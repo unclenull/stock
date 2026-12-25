@@ -7,8 +7,8 @@ import traceback
 import atexit
 from datetime import datetime
 import random
-import requests
-from requests.exceptions import Timeout
+from curl_cffi import requests
+from curl_cffi.requests.exceptions import Timeout, RequestException
 import errno
 from windows_toasts import Toast, WindowsToaster, ToastDisplayImage
 
@@ -23,6 +23,7 @@ dataLockFile = f"{folder}/stock.dat.lock"
 pidFile = f"{folder}/stock.runner.pid"
 logFile = f"{folder}/stock.log"
 ONCE_MODE = len(sys.argv) > 1
+DEBUG = bool(os.environ.get("STOCK_DEBUG"))
 
 Pid = os.getpid()
 
@@ -92,7 +93,13 @@ def global_exception_handler(exctype, value, tb):
 
 def cleanup():
     LogFileHandle.close()
-    os.remove(pidFile)
+    try:
+        with open(pidFile, "r", encoding="utf-8") as f:
+            if f.read().strip() != str(Pid):
+                return  # another runner already owns the pid file
+        os.remove(pidFile)
+    except Exception:
+        pass
 
 
 def readConfig():
@@ -103,7 +110,7 @@ def readConfig():
         try:
             Config = json.load(f)
         except Exception:
-            traceback.print_exc(file=logFile)
+            log(traceback.format_exc())
             return
 
     if len(Config["threshold"]["indices"]) != len(Config["indices"]):
@@ -180,11 +187,10 @@ def retrieveStockData():
             log(f"Retrieve from ({start_ts}): {url}")
         rsp = requests.get(
             url,
+            proxies={"http": None, "https": None},
             timeout=Config["delay"],
-            headers={
-                **Server["headers"],
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            },
+            headers=Server["headers"],
+            impersonate="chrome"
         )
         # this_ts = round(time.time() * 1000)
         # log(f'roundtrip ({this_ts}): {this_ts - start_ts}, between: {this_ts - last_ts}')
@@ -197,7 +203,7 @@ def retrieveStockData():
         msg = f"Request to {url} timed out ({round(time.time() * 1000) - start_ts})."
         log(msg)
         return msg
-    except Exception as er:
+    except RequestException as er:
         log(f"Failed to retrieve from {url}: {repr(er)}")
         return repr(er)
 
@@ -206,6 +212,8 @@ def retrieveStockData():
         if Server["has_price"]:
             for i, (name, _) in enumerate(data):
                 data[i][0] = name[0:2].replace(" ", "")
+        if DEBUG:
+            log(f"Fetch ok in {round(time.time() * 1000) - start_ts} ms")
         # import pdb; pdb.set_trace()
         # log(f"Parsed: {json.dumps(data)}")
         return data
@@ -284,9 +292,11 @@ def delDataLockFile():
     if os.path.exists(dataLockFile):
         try:
             os.remove(dataLockFile)
-        except PermissionError as e:
-            if e.errno == errno.EACCES and "used by another process" in str(e):
-                log(f"Runner sync failed.\n Error: {e}")
+        except Exception as e:
+            log(f"Runner sync failed.\n Error: {e}")
+        # except PermissionError as e:
+        #     if e.errno == errno.EACCES and "used by another process" in str(e):
+        #         log(f"Runner sync failed.\n Error: {e}")
 
 
 truncate_if_large(logFile)
@@ -345,12 +355,17 @@ else:
 
 delDataLockFile()
 
+fLock = open(dataLockFile, "w", encoding="utf-8")
+fLock.write(" ")
+fLock.flush()  # in-flight signal covers the data truncation below
+
 with open(dataFile, "w", encoding="utf-8") as fData:  # data cleared
     # log(f'Data opened')
     time.sleep(1)  # getftime in vim returns seconds
-    with open(dataLockFile, "w", encoding="utf-8") as fLock:
+    with fLock:  # already open & written: the lock is active during boot
         if data_modified_date == datetime.now().date() and "notified" in Data:
             Notified = Data["notified"]
+            log(f"Restored {len(Notified)} notified indices from today's data")
         JsonData = {"notified": Notified}
         lastReadDate = datetime.now().date()
         while True:
@@ -376,6 +391,8 @@ with open(dataFile, "w", encoding="utf-8") as fData:  # data cleared
                     and now <= time_end2
                 ):
                     market_time = True
+            if DEBUG:
+                log(f"Cycle: server={Server['headers']['Referer']}, market={market_time}, prices={'ok' if type(prices) is list else repr(prices)[:60]}")
 
             if type(prices) is list:
                 ContiguousRetry = 0
@@ -395,23 +412,18 @@ with open(dataFile, "w", encoding="utf-8") as fData:  # data cleared
 
             fLock.write(" ")
             fLock.flush()
-            # log(f"1 lock/data: {datetime.fromtimestamp(os.path.getmtime(dataLockFile)).strftime('%H:%M:%S')}/{datetime.fromtimestamp(os.path.getmtime(dataFile)).strftime('%H:%M:%S')}")
 
             fData.seek(0)
-            # import pdb; pdb.set_trace()
-            # text = json.dumps(JsonData)
-            # log(f"Data modified: {text}")
-            # fData.write(text)
-
             fData.write(json.dumps(JsonData, ensure_ascii=False))
             fData.truncate()
             fData.flush()
-            # log("Data written")
-            # log(f"2 lock/data: {datetime.fromtimestamp(os.path.getmtime(dataLockFile)).strftime('%H:%M:%S')}/{datetime.fromtimestamp(os.path.getmtime(dataFile)).strftime('%H:%M:%S')}")
+            if DEBUG:
+                delta = os.stat(dataLockFile).st_mtime_ns - os.stat(dataFile).st_mtime_ns
+                log(f"Write ok: lock-data delta {delta} ns")
             if type(prices) is str:
                 if ContiguousRetry < 3:
                     ContiguousRetry += 1
-                    log(f'Retry {ContiguousRetry}')
+                    log(f'Retry {ContiguousRetry}: {repr(prices)[:80]}')
                     continue
 
             if market_time:

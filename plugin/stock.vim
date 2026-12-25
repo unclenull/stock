@@ -3,6 +3,8 @@
 " formateJxData()
 
 
+let g:stk_debug = 0
+
 hi stk_up guifg='#5d6b00'
 hi stk_up_hl guifg='#cb4b16'
 hi stk_down guifg='#1d7069'
@@ -18,6 +20,8 @@ if !isdirectory(s:stk_folder)
   call mkdir(s:stk_folder)
   call mkdir(s:stk_folder . '/cfg')
 endif
+
+let s:stk_debug = get(g:, 'stk_debug', 0)
 
 let s:stk_config_path = s:stk_folder . '/cfg/stock.cfg.json'
 let g:stk_data_path = s:stk_folder. '/stock.dat.json'
@@ -40,6 +44,12 @@ function! s:LogErr(msg)
   echohl WarningMsg
   echom "[STOCK-". strftime("%m/%d %H:%M:%S") . ']ERROR: ' . a:msg
   echohl None
+endfunction
+
+function! s:Debug(msg)
+  if s:stk_debug
+    call s:Log('DEBUG: ' . a:msg)
+  endif
 endfunction
 
 function! s:IsProcessRunning(pid)
@@ -74,7 +84,7 @@ function! s:CheckRunner(silent)
         endif
         return l:pid
       else
-        call s:Log("Stopped runner: " . l:pid)
+        call s:Log("Dead runner: " . l:pid)
       endif
     else
       if 1 || !a:silent
@@ -141,13 +151,13 @@ function GetMidnight()
   return os.time(date_table)
 end
 
-function KillPid(pid)
-  print("Killing runner: " .. pid)
-  vim.loop.kill(pid, 9, on_exit)
-  if ok then
-  else
-    print({{"Failed to invoke 'pcall', Lua error: "..err, "ErrorMsg"}}, true, {})
-  end
+--- mtime in nanoseconds, -1 when the file does not exist
+function FileTimeNs(path)
+    local st = vim.loop.fs_stat(path)
+    if st == nil then
+        return -1
+    end
+    return st.mtime.sec * 1e9 + st.mtime.nsec
 end
 
 EOF
@@ -158,10 +168,15 @@ endfunction
 
 function! s:ReadData()
   let l:content = luaeval('ReadDataInner()')
-  "call s:Log('data content: ' . l:content)
+  call s:Debug('stk data:' . l:content)
   let g:stk_last_read_time = localtime()
   if len(l:content) > 0
-    return json_decode(l:content)
+    try
+      return json_decode(l:content)
+    catch
+      call s:LogErr('Corrupt data, retrying: ' . v:exception)
+      return {}
+    endtry
   else
     return {}
   endif
@@ -228,7 +243,7 @@ function! s:handle_stderr(data)
 endfunction
 
 function! s:StartRunner(check)
-  "call s:Log('StartRunner')
+  call s:Log('StartRunner ' . string(a:check))
   let l:failed = 0
 
   try
@@ -236,7 +251,7 @@ function! s:StartRunner(check)
       throw ''
     endif
 
-    call writefile([""], s:stk_runner_pid_path, 'b') " prevent newline
+    call writefile([""], s:stk_runner_pid_path, 'b') " 'b' prevents newline
 
     let l:jobid = jobstart(["python", s:stk_runner_path], {'on_stderr': {job_id, data, event -> s:handle_stderr(data)}})
 
@@ -257,6 +272,7 @@ function! s:StartRunner(check)
       call writefile([l:pid], s:stk_runner_pid_path)
     endif
   catch
+    call s:Log('StartRunner catching...')
     if v:exception != ''
       let l:failed = 1
       call s:LogErr(v:exception)
@@ -269,57 +285,61 @@ function! s:StartRunner(check)
 endfunction
 
 function! s:WaitDisplay(timer)
-  "call s:Log('WaitDisplay: ' . getftime(g:stk_data_path) . ' ' . s:stk_last_read_time)
-  if filereadable(g:stk_data_path) && getftime(g:stk_data_path) > g:stk_last_read_time && getfsize(g:stk_data_path) > 0
+  call s:Debug('WaitDisplay: ' . getftime(g:stk_data_path) . ' ' . g:stk_last_read_time)
+  let g:stk_file_time = getftime(g:stk_data_path)
+  if filereadable(g:stk_data_path) && getfsize(g:stk_data_path) > 0
+      \ && luaeval('FileTimeNs(_A)', g:stk_data_path) >= g:stk_last_read_time * 1000000000
     call s:DisplayPrices(0)
   else
-    call s:Log('Update pending')
+    call s:Log('Update pending (' . string(g:stk_last_read_time) . ')')
     let s:stk_timer = timer_start(1000, 's:WaitDisplay')
   endif
 endfunction
 
 " a:timer = 0: called directly once rather than intermittently at market time  
 function! s:DisplayPrices(timer)
-  "call s:Log('DisplayPrices')
+  call s:Debug('DisplayPrices')
   let l:tCfg = getftime(s:stk_config_path)
   if l:tCfg > s:stk_cfg_ts
     call s:ReadConfig()
     let s:stk_cfg_ts = l:tCfg
   endif
 
-  let l:tData = getftime(g:stk_data_path)
+  let l:stk_delay = s:stk_delay
 
-  if !filereadable(s:stk_data_lock_path)
-    let l:tLock = 12345678901 ":locked: one more digit
-  else
-    let l:tLock = getftime(s:stk_data_lock_path)
-  endif
-  "call s:Log('Lock/Data: ' . l:tLock . '/' . l:tData . ' >' . (l:tLock > l:tData) . ' timer:' . a:timer)
-  if a:timer && l:tLock > l:tData
+  let l:tDataNs = luaeval('FileTimeNs(_A)', g:stk_data_path)
+  let l:tLockNs = luaeval('FileTimeNs(_A)', s:stk_data_lock_path)
+  let g:stk_file_time = getftime(g:stk_data_path)
+  call s:Debug('lock/data: ' . l:tLockNs . ' / ' . l:tDataNs . ' (delta ' . (l:tLockNs - l:tDataNs) . ' ns), age: ' . (localtime() - g:stk_file_time) . 's, timer: ' . a:timer)
+  if a:timer && l:tLockNs > l:tDataNs
     call s:Log('Data locked (if loop, runner quit abruptly, go to verify then call <leader>su...)')
     let s:stk_timer = timer_start(1000, 's:DisplayPrices')
     return
   endif
 
-  "call s:Log('Data age: ' . string(localtime() - l:tData))
-  if a:timer && localtime() - l:tData > 60 " 1 min
+  "call s:Log('Data age: ' . string(localtime() - g:stk_file_time))
+  if a:timer && localtime() - g:stk_file_time > 60 " 1 min
     call s:Log("Data obsolete (runner crashed or wake from sleep)")
     call StockRun()
     return
-  end 
+  end
 
-  let l:updated = l:tData > g:stk_last_read_time
+  let l:stk_last_read_time = g:stk_last_read_time
+  let l:updated = g:stk_file_time >= l:stk_last_read_time
   let l:data = s:ReadData()
   "Only check runner if called in market time (by schedule) & data is not updated by runner
   let l:waiting = a:timer && !l:updated
-  "call s:Log('modified data/last: ' . string(l:tData) . ' ' . string(g:stk_last_read_time) . ' a:timer: ' . string(a:timer))
+  "call s:Log('modified data/last: ' . string(g:stk_file_time) . ' ' . string(g:stk_last_read_time) . ' a:timer: ' . string(a:timer))
   if l:waiting
-    call s:Log('waiting: ' . string(l:tData) . ' ' . string(g:stk_last_read_time))
+    call s:Debug('waiting for runner data: ' . string(g:stk_file_time) . ' / ' . string(l:stk_last_read_time))
+    let l:stk_delay = float2nr(s:stk_delay*1.5) "Break the cycle rhythm with runner"
+
     if !s:CheckRunner(1)
       call s:StartRunner(0)
       return
     endif
   else
+    "call s:Log('Show: ' . string(g:stk_file_time) . ' ' . string(l:stk_last_read_time))
     if has_key(l:data, 'prices')
       if type(l:data['prices']) == v:t_string
         let l:error = "[STOCK] Error"
@@ -346,7 +366,7 @@ function! s:DisplayPrices(timer)
             if type(value) == v:t_string && value == s:VAL_PLACEHOLDER
               let l:hl = 'stk_even'
             else
-              let l:threshold = s:stk_config["threshold"]["indices"][ix]
+              let l:threshold = s:stk_config["threshold"]["indices"][l:ix]
               if value >= l:threshold
                 let l:hl = 'stk_up_hl'
               elseif value <= -l:threshold
@@ -425,22 +445,23 @@ function! s:DisplayPrices(timer)
     let l:min = l:min % 60
     call s:Log('Scheduled after ' . l:hour . ':' . l:min)
   else
-    let s:stk_timer = timer_start(s:stk_delay, 's:DisplayPrices')
+    let s:stk_timer = timer_start(l:stk_delay, 's:DisplayPrices')
+    call s:Debug('cycle done: rerender in ' . string(l:stk_delay / 1000) . 's, output: ' . strtrans(g:stk_output))
   endif
 
-  "Display a correct one before quit
+  "Display a correct one before quit when runner error
   "echom 'aaaa' . (l:target_days || l:target_hour)
   "echom 'bbbb' . (!has_key(l:data, 'prices') || type(l:data['prices']) == v:t_string)
   "echom 'cccc' . (s:stk_retry < 3)
   if (l:target_days || l:target_hour) && (!has_key(l:data, 'prices') || type(l:data['prices']) == v:t_string) && s:stk_retry < 3
     call s:Log('Retry ' . s:stk_retry)
     let s:stk_retry += 1
-    let s:stk_timer = timer_start(s:stk_delay, 's:DisplayPrices')
+    call StockRefresh()
   endif
 endfunction
 
 function! StockRun()
-  "call s:Log('StockRun')
+  call s:Log('StockRun')
   if !s:ReadConfig()
     return
   endif
@@ -496,12 +517,7 @@ function! StockRun()
 endfunction
 
 function! StockRefresh()
-  "call s:Log('refreshing')
-  call writefile([""], g:stk_data_path, 'b') " prevent newline
-  call StockRun()
-endfunction
-
-function! StockUpdate()
+  let s:stk_retry = 0
   if s:stk_timer
     call timer_stop(s:stk_timer)
     let s:stk_timer = 0
@@ -509,10 +525,11 @@ function! StockUpdate()
 
   let l:pid = s:CheckRunner(1)
   if l:pid > 1
-    call s:Log("Killing runner: " .. l:pid)
     lua vim.loop.kill(vim.fn['eval']('l:pid'), 9)
+    sleep 200m " let the dying runner release its data-file handle first
   endif
-  call StockRefresh()
+  call writefile([""], g:stk_data_path, 'b') " prevent newline
+  call StockRun()
 endfunction
 
 function! StockClean()
@@ -536,5 +553,5 @@ endfunction
 
 autocmd VimEnter * call StockRun()
 autocmd VimLeave * call StockClean()
-nnoremap <Leader>su :call StockUpdate()<Enter>
+nnoremap <Leader>sr :call StockRefresh()<Enter>
 nnoremap <Leader>sp :call StockPrices()<Enter>

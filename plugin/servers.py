@@ -149,10 +149,9 @@ def _east_rsp_parser(rsp, server, price):
 
 
 east = {
-    'url_formatter': lambda codes:
-    f"https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&secids={codes}&fields=f2,f3,f14&cb=qa_wap_jsonpCB1737645019281",
+    'url_formatter': lambda codes: f"https://{random.randint(1,99)}.push2.eastmoney.com/api/qt/ulist/sse?secids={codes}&fields=f12,f13,f14,f19,f139,f148,f2,f4,f1,f125,f18,f3,f152,f5,f30,f31,f32,f6,f8,f7,f10,f22,f9,f112,f100&invt=3&ut=fa5fd1943c7b386f172d6893dbfba10b&fid=&po=1&pi=0&pz=2&mpi=6000&dect=1",
     'headers': {
-        "Referer": "https://guba.eastmoney.com/"
+        "Referer": "https://quote.eastmoney.com/zixuan/"
     },
     'code_converter': _east_code_converter,
     'rsp_parser': _east_rsp_parser,
@@ -272,7 +271,7 @@ def _sohu_rsp_parser(rsp, server, price):
     ls = json.loads(rsp.text[10:-3])[1:]
     # import pdb; pdb.set_trace()
     for item in ls:
-        if len(item):
+        if item is not None:
             data.append([item[1], item[2] if price else float(item[3][0:-1])])
         else:
             data.append([NAME_PLACEHOLDER, VAL_PLACEHOLDER])
@@ -289,4 +288,5 @@ sohu = {
     'rsp_parser': _sohu_rsp_parser,
     'has_price': True,
 }
-Servers = (east, qq, sina, xq, cls, sohu)
+# Servers = (east, qq, sina, xq, cls, sohu)
+Servers = (qq, sina, xq, cls, sohu)
